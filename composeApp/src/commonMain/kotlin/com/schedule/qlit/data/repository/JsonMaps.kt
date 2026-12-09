@@ -47,14 +47,17 @@ internal fun parseJsonMap(raw: String): Map<String, Any?> =
 internal fun urlEncodeForm(value: String): String {
     val out = StringBuilder(value.length)
     for (byte in value.encodeToByteArray()) {
-        val c = byte.toInt().toChar()
+        // 必须按无符号处理：有符号 byte 会让 0x80 以上的 UTF-8 字节产出 "-80" 这种非法转义
+        val c = byte.toInt() and 0xFF
         when {
-            c.isLetterOrDigit() || c == '.' || c == '-' || c == '*' || c == '_' ->
-                out.append(c)
-            c == ' ' -> out.append('+')
-            else -> out.append('%').append(
-                (byte.toInt() and 0xFF).toString(16).uppercase().padStart(2, '0')
-            )
+            // 只放行 ASCII unreserved。原先用 Char.isLetterOrDigit() 会把中文等
+            // Unicode 字母当成 unreserved 原样吐出，请求直接坏掉。
+            (c in 0x30..0x39) || (c in 0x41..0x5A) || (c in 0x61..0x7A) ||
+                c == '.'.code || c == '-'.code || c == '*'.code || c == '_'.code ->
+                out.append(c.toChar())
+            c == ' '.code -> out.append('+')
+            // 注意：'+' 落到这里会被编成 %2B，这正是 Base64 密文必须的行为
+            else -> out.append('%').append(c.toString(16).uppercase().padStart(2, '0'))
         }
     }
     return out.toString()

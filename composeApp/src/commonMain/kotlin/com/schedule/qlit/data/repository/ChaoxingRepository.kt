@@ -38,6 +38,10 @@ object ChaoxingRepository {
 
     private const val LOGIN_PAGE = "https://passport2.chaoxing.com/login"
     private const val LOGIN_API = "https://passport2.chaoxing.com/fanyalogin"
+    /** 登录域：host-only cookie（JSESSIONID / route）只在这一域有效。 */
+    private const val LOGIN_HOST = "passport2.chaoxing.com"
+    /** 业务域：同样下发 host-only 的 route/k8s/jrose，与登录域同名互不相通。 */
+    private const val API_HOST = "mooc1-api.chaoxing.com"
     private const val WORK_TRANSFER = "https://mooc1-api.chaoxing.com/mooc-ans/work/transfer/stu-work"
     private const val EXAM_TRANSFER = "https://mooc1-api.chaoxing.com/mooc-ans/exam/test/transfer/examlist"
     private const val COURSE_LIST =
@@ -49,8 +53,14 @@ object ChaoxingRepository {
     private const val KEY_UNAME = "uname"
     private const val KEY_PASSWORD = "password"
 
-    /** 登录成功后必须出现的关键 cookie（用于判断是否真的登录成功）。 */
-    private val REQUIRED_COOKIES = setOf("vc3", "_uid", "fid")
+    /**
+     * 登录成功后必须**同时**出现的关键 cookie。
+     *
+     * 老逻辑用 `any { containsKey }`：vc3 / _uid / fid 命中任意一个就算登录成功。
+     * 部分机构页面上 fid 是预置值，会让“其实没登上”被判成成功。这里收紧为 vc3 + _uid
+     * 必须同时存在，fid 只作为附加信息不参与判定。
+     */
+    private val REQUIRED_COOKIES = setOf("vc3", "_uid")
 
     private const val UA =
         "Mozilla/5.0 (Linux; Android 15; RMX5010 Build/BP2A.250605.015) AppleWebKit/537.36 " +
@@ -96,6 +106,9 @@ object ChaoxingRepository {
                 val encPwd = ChaoxingCrypto.encrypt(password)
 
                 // 3. POST /fanyalogin（按交接文档 §4.3），Set-Cookie 会 merge 进同一个 jar
+                // 必须带上第 1 步拿到的种子会话：超星的 /login → /mlogin 是 302 链路，
+                // 不带 JSESSIONID/route 时服务端会在新会话上认证并重新下发会话 cookie，
+                // 与官方页面行为不一致，也是被判风控的高发点。
                 val body = linkedMapOf(
                     "fid" to "-1",
                     "uname" to encUname,
@@ -108,22 +121,27 @@ object ChaoxingRepository {
                     "independentId" to "0",
                     "independentNameId" to "0"
                 ).entries.joinToString("&") { (k, v) ->
-                    "${k.encodeURLQueryComponent(spaceToPlus = true)}=${v.encodeURLQueryComponent(spaceToPlus = true)}"
+                    // 不要用 Ktor 的 encodeURLQueryComponent(spaceToPlus = true)：
+                    // 它把 '+' 当空格表意保留原样，而 Base64 密文里的 '+' 一旦裸发，
+                    // 服务端 form 解析会先把它还原成空格，密文直接损坏，只能回
+                    // “用户名或密码错误”。base64 的 + / = 都必须百分号编码。
+                    "${urlEncodeForm(k)}=${urlEncodeForm(v)}"
                 }
 
-                val respText = postForm(LOGIN_API, body, seedJar, null)
+                val seedCookie = seedJar.header(LOGIN_HOST, "/fanyalogin")
+                val respText = postForm(LOGIN_API, body, seedJar, seedCookie)
 
                 // 4. 成功判定：JSON status==true，且关键 cookie 已落盘
                 val statusOk = respText.contains("\"status\"\\s*:\\s*true".toRegex()) ||
                     respText.contains("\"status\":true")
-                val hasCookies = REQUIRED_COOKIES.any { seedJar.containsKey(it) }
+                val hasCookies = seedJar.names("chaoxing.com").containsAll(REQUIRED_COOKIES)
                 if (!statusOk || !hasCookies) {
                     val msg = parseLoginError(respText) ?: "登录失败，请检查账号密码或稍后重试"
                     return@withContext LoginResultData(false, msg)
                 }
 
-                // 5. 持久化全量 cookie（明文，便于后续请求直接复用）+ 账号密码（加密）
-                cookieStore().putString(KEY_COOKIE, seedJar.toCookieHeader())
+                // 5. 持久化全量 cookie（带 Domain/Path 的结构化串）+ 账号密码（加密）
+                cookieStore().putString(KEY_COOKIE, seedJar.toCookieString())
                 val secure = secureStore()
                 secure.putString(KEY_UNAME, uname)
                 secure.putString(KEY_PASSWORD, password)
@@ -138,8 +156,8 @@ object ChaoxingRepository {
      * 拉取作业 + 考试待办。若 cookie 失效会抛 [CookieExpiredException]。
      */
     suspend fun fetchTasks(): ChaoxingTaskResult = withContext(IODispatcher) {
-        val cookie = cookieStore().getString(KEY_COOKIE, "") ?: ""
-        if (cookie.isBlank()) {
+        val jar = loadCookieJar()
+        if (jar.isEmpty()) {
             markChaoxingWidgetExpired()
             throw CookieExpiredException()
         }
@@ -147,16 +165,37 @@ object ChaoxingRepository {
         val workHtml: String
         val examHtml: String
         try {
-            workHtml = fetchText(WORK_TRANSFER, jar = CookieJar(), cookieHeader = cookie, followRedirects = true)
+            workHtml = fetchText(
+                WORK_TRANSFER,
+                jar = jar,
+                cookieHeader = jar.header(API_HOST, "/mooc-ans/work/transfer/stu-work"),
+                followRedirects = true
+            )
             throwIfLoginRedirected(workHtml)
-            examHtml = fetchText(EXAM_TRANSFER, jar = CookieJar(), cookieHeader = cookie, followRedirects = true)
+            examHtml = fetchText(
+                EXAM_TRANSFER,
+                jar = jar,
+                cookieHeader = jar.header(API_HOST, "/mooc-ans/exam/test/transfer/examlist"),
+                followRedirects = true
+            )
             throwIfLoginRedirected(examHtml)
         } catch (e: CookieExpiredException) {
             markChaoxingWidgetExpired()
             throw e
+        } finally {
+            // 服务端会轮换 route/k8s/jrose 等粘性路由 cookie，拉完必须回写；
+            // 老逻辑用一次性的临时 jar，拿到的新亲和 cookie 全部丢弃，下次还带上一轮的。
+            cookieStore().putString(KEY_COOKIE, jar.toCookieString())
         }
         val courseNameMap = runCatching {
-            parseCourseNameMap(fetchText(COURSE_LIST, jar = CookieJar(), cookieHeader = cookie, followRedirects = true))
+            parseCourseNameMap(
+                fetchText(
+                    COURSE_LIST,
+                    jar = jar,
+                    cookieHeader = jar.header(API_HOST, "/mycourse/backclazzdata"),
+                    followRedirects = true
+                )
+            )
         }.getOrDefault(emptyMap())
         val works = parseWorkItems(workHtml)
         val exams = parseExamItems(examHtml)
@@ -178,31 +217,120 @@ object ChaoxingRepository {
     /** 登录失效异常，UI 据此回到登录态。 */
     class CookieExpiredException : RuntimeException("超星登录已失效，请重新登录")
 
-    /** 轻量 cookie 容器：仅记录本次请求链路里所有 Set-Cookie 的 name=value。 */
-    private class CookieJar {
-        private val map = LinkedHashMap<String, String>()
-        fun merge(setCookieHeader: String?) {
+    /**
+     * 域感知的 cookie 容器。
+     *
+     * 超星在 passport2.chaoxing.com 与 mooc1-api.chaoxing.com 都会下发**同名 host-only**
+     * cookie（route / k8s / jrose，部分链路还有 JSESSIONID）。老实现用 name→value 的扁平
+     * map：同名项互相覆盖，发送时又把所有 cookie 拼成一条 header 发给所有域，服务端读到的
+     * 会话因此是错的——登录明明成功，待办接口却一直回“请重新登录”。
+     *
+     * 这里按 (name, domain, path) 三元组建键，发送时按目标 host + path 过滤。
+     */
+    internal class CookieJar {
+
+        private data class Key(val name: String, val domain: String, val path: String)
+
+        private val map = LinkedHashMap<Key, String>()
+
+        fun merge(host: String, setCookieHeader: String?) {
             if (setCookieHeader.isNullOrBlank()) return
-            // Set-Cookie 可能多行，每行形如 "name=value; Path=/; Domain=.chaoxing.com; ..."
-            for (raw in setCookieHeader.split("\n", ";")) {
-                val item = raw.trim()
-                if (item.isEmpty() || '=' !in item) continue
-                val idx = item.indexOf('=')
-                val name = item.substring(0, idx).trim()
-                val value = item.substring(idx + 1).trim()
+            for (line in setCookieHeader.split("\n")) {
+                val attrs = line.split(";").map { it.trim() }.filter { it.isNotEmpty() }
+                val pair = attrs.firstOrNull() ?: continue
+                val idx = pair.indexOf('=')
+                if (idx <= 0) continue
+                val name = pair.substring(0, idx).trim()
+                val value = pair.substring(idx + 1).trim()
                 if (name.isEmpty()) continue
-                // 跳过属性名
-                if (name.equals("Path", true) || name.equals("Domain", true) ||
-                    name.equals("Expires", true) || name.equals("Max-Age", true) ||
-                    name.equals("Secure", true) || name.equals("HttpOnly", true) ||
-                    name.equals("SameSite", true)
-                ) continue
-                map[name] = value
+
+                // 无 Domain 属性 = host-only，归到响应方自己的域
+                val domain = attrs.firstOrNull { it.startsWith("Domain=", ignoreCase = true) }
+                    ?.substringAfter('=')
+                    ?.trim()
+                    ?.removePrefix(".")
+                    ?.lowercase()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: host.lowercase()
+                val path = attrs.firstOrNull { it.startsWith("Path=", ignoreCase = true) }
+                    ?.substringAfter('=')
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: "/"
+
+                if (isExpiredOrDeletion(attrs)) {
+                    map.keys.removeAll { it.name == name && it.domain == domain && it.path == path }
+                    continue
+                }
+                map[Key(name, domain, path)] = value
             }
         }
-        fun toCookieHeader(): String =
-            map.entries.joinToString("; ") { "${it.key}=${it.value}" }
-        fun containsKey(name: String): Boolean = map.containsKey(name)
+
+        private fun isExpiredOrDeletion(attrs: List<String>): Boolean {
+            val maxAge = attrs.firstOrNull { it.startsWith("Max-Age=", ignoreCase = true) }
+                ?.substringAfter('=')?.trim()?.toLongOrNull()
+            if (maxAge != null && maxAge <= 0L) return true
+            val expires = attrs.firstOrNull { it.startsWith("Expires=", ignoreCase = true) }
+                ?.substringAfter('=')?.trim()?.lowercase()
+            return expires != null && expires.contains("1970")
+        }
+
+        /** 按目标 host + path 拼出该发出去的 Cookie 请求头。 */
+        fun header(host: String, path: String): String =
+            entriesFor(host, path).joinToString("; ") { (k, v) -> "${k.name}=${v}" }
+
+        /** 该 host 下已有的 cookie 名集合（用于登录成功判定）。 */
+        fun names(host: String): Set<String> =
+            map.keys.filter { domainMatches(it.domain, host) }.map { it.name }.toSet()
+
+        fun isEmpty(): Boolean = map.isEmpty()
+
+        /** 结构化持久化：每行 `name=value; Domain=..; Path=..`，可被 [merge] 原样读回。 */
+        fun toCookieString(): String =
+            map.entries.joinToString("\n") { (k, v) ->
+                "${k.name}=${v}; Domain=${k.domain}; Path=${k.path}"
+            }
+
+        private fun entriesFor(host: String, path: String): List<Map.Entry<Key, String>> =
+            map.entries.filter {
+                domainMatches(it.key.domain, host) && pathMatches(it.key.path, path)
+            }
+
+        private fun domainMatches(domain: String, host: String): Boolean {
+            val h = host.lowercase()
+            return h == domain || h.endsWith(".$domain")
+        }
+
+        private fun pathMatches(cookiePath: String, path: String): Boolean =
+            cookiePath == "/" || path.startsWith(cookiePath)
+    }
+
+    /**
+     * 从 prefs 装载 cookie jar。
+     *
+     * 旧版存的是无域信息的扁平串（`a=b; c=d`），无法还原真实域，这里按 `.chaoxing.com`
+     * 兜底迁移，保证升级后不必重登；下次登录会用结构化格式覆盖它。
+     */
+    private fun loadCookieJar(): CookieJar {
+        val raw = cookieStore().getString(KEY_COOKIE, "") ?: ""
+        val jar = CookieJar()
+        if (raw.isBlank()) return jar
+
+        val structured = raw.contains("Domain=", ignoreCase = true) && raw.contains('\n')
+        if (structured) {
+            jar.merge("chaoxing.com", raw)
+            return jar
+        }
+        for (item in raw.split(";", "\n")) {
+            val t = item.trim()
+            val i = t.indexOf('=')
+            if (i <= 0) continue
+            val name = t.substring(0, i).trim()
+            val value = t.substring(i + 1).trim()
+            if (name.isEmpty()) continue
+            jar.merge("chaoxing.com", "$name=$value; Domain=.chaoxing.com; Path=/")
+        }
+        return jar
     }
 
     private suspend fun fetchText(
@@ -221,7 +349,7 @@ object ChaoxingRepository {
             },
             followRedirects = followRedirects,
         )
-        jar.merge(concatSetCookie(resp))
+        jar.merge(Url(url).host, concatSetCookie(resp))
         return resp.text()
     }
 
@@ -245,7 +373,7 @@ object ChaoxingRepository {
             },
             followRedirects = false, // 登录响应通常是 200 + JSON，不跟跳转
         )
-        jar.merge(concatSetCookie(resp))
+        jar.merge(Url(url).host, concatSetCookie(resp))
         return resp.text()
     }
 
@@ -259,17 +387,21 @@ object ChaoxingRepository {
         val text = respText.trim()
         return when {
             text.contains("密码错误", true) || text.contains("用户名或密码错误") -> "账号或密码错误"
-            text.contains("验证码") -> "需要验证码，请稍后重试或在网页端登录一次"
+            text.contains("twoFactorLoginUrl", true) || text.contains("二次验证") ||
+                text.contains("doubleFactor", true) -> "该账号开启了二次验证，请在网页端完成一次登录"
+            text.contains("验证码") || text.contains("安全验证") -> "需要验证码或安全验证，请稍后重试或在网页端登录一次"
             text.contains("\"status\":false", true) -> "登录被拒绝，可能触发了风控"
             else -> null
         }
     }
 
-    /** 检测最终页面是否被重定向回了登录页。 */
+    /** 检测最终页面/响应体是否表示未登录。 */
     private fun throwIfLoginRedirected(html: String) {
         if (html.contains("passport2.chaoxing.com/login") ||
             html.contains("id=\"pwdLogin\"") ||
-            (html.contains("请输入手机号") && html.contains("请输入密码"))
+            (html.contains("请输入手机号") && html.contains("请输入密码")) ||
+            // 业务接口在 200 里直接回 JSON：{"result":0,"msg":"请重新登录","status":false}
+            html.contains("请重新登录")
         ) {
             throw CookieExpiredException()
         }
