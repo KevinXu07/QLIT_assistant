@@ -10,7 +10,6 @@ import com.schedule.qlit.data.store.KeyValueStore
 import com.schedule.qlit.data.store.kvStore
 import io.ktor.http.Url
 import io.ktor.http.decodeURLQueryComponent
-import io.ktor.http.encodeURLQueryComponent
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -134,7 +133,10 @@ object ChaoxingRepository {
                 // 4. 成功判定：JSON status==true，且关键 cookie 已落盘
                 val statusOk = respText.contains("\"status\"\\s*:\\s*true".toRegex()) ||
                     respText.contains("\"status\":true")
-                val hasCookies = seedJar.names("chaoxing.com").containsAll(REQUIRED_COOKIES)
+                // names() 按 host 做域匹配：查 LOGIN_HOST 时，Domain=.chaoxing.com
+                // 与 passport2 上的 host-only cookie 都会命中。查 "chaoxing.com"
+                // 会漏掉只挂在登录域上的 vc3 / _uid。
+                val hasCookies = seedJar.names(LOGIN_HOST).containsAll(REQUIRED_COOKIES)
                 if (!statusOk || !hasCookies) {
                     val msg = parseLoginError(respText) ?: "登录失败，请检查账号密码或稍后重试"
                     return@withContext LoginResultData(false, msg)
@@ -164,6 +166,7 @@ object ChaoxingRepository {
 
         val workHtml: String
         val examHtml: String
+        val courseNameMap: Map<String, String>
         try {
             workHtml = fetchText(
                 WORK_TRANSFER,
@@ -179,6 +182,16 @@ object ChaoxingRepository {
                 followRedirects = true
             )
             throwIfLoginRedirected(examHtml)
+            courseNameMap = runCatching {
+                parseCourseNameMap(
+                    fetchText(
+                        COURSE_LIST,
+                        jar = jar,
+                        cookieHeader = jar.header(API_HOST, "/mycourse/backclazzdata"),
+                        followRedirects = true
+                    )
+                )
+            }.getOrDefault(emptyMap())
         } catch (e: CookieExpiredException) {
             markChaoxingWidgetExpired()
             throw e
@@ -187,16 +200,6 @@ object ChaoxingRepository {
             // 老逻辑用一次性的临时 jar，拿到的新亲和 cookie 全部丢弃，下次还带上一轮的。
             cookieStore().putString(KEY_COOKIE, jar.toCookieString())
         }
-        val courseNameMap = runCatching {
-            parseCourseNameMap(
-                fetchText(
-                    COURSE_LIST,
-                    jar = jar,
-                    cookieHeader = jar.header(API_HOST, "/mycourse/backclazzdata"),
-                    followRedirects = true
-                )
-            )
-        }.getOrDefault(emptyMap())
         val works = parseWorkItems(workHtml)
         val exams = parseExamItems(examHtml)
         val enriched = enrichCourseNames(works, exams, courseNameMap)
@@ -311,12 +314,20 @@ object ChaoxingRepository {
      * 旧版存的是无域信息的扁平串（`a=b; c=d`），无法还原真实域，这里按 `.chaoxing.com`
      * 兜底迁移，保证升级后不必重登；下次登录会用结构化格式覆盖它。
      */
-    private fun loadCookieJar(): CookieJar {
-        val raw = cookieStore().getString(KEY_COOKIE, "") ?: ""
+    private fun loadCookieJar(): CookieJar =
+        parseCookieJar(cookieStore().getString(KEY_COOKIE, "") ?: "")
+
+    /**
+     * 解析 prefs 里的 cookie 串。结构化格式每行都带 `Domain=`（单条 cookie
+     * 时没有换行）；旧版扁平串是 `a=b; c=d`，不含 `Domain=`。
+     */
+    internal fun parseCookieJar(raw: String): CookieJar {
         val jar = CookieJar()
         if (raw.isBlank()) return jar
 
-        val structured = raw.contains("Domain=", ignoreCase = true) && raw.contains('\n')
+        // 不能要求换行：只存了一条 cookie 时 toCookieString() 没有 '\n'，
+        // 若误走扁平解析会按 ';' 切开，把 Domain / Path 当成 cookie 名。
+        val structured = raw.contains("Domain=", ignoreCase = true)
         if (structured) {
             jar.merge("chaoxing.com", raw)
             return jar

@@ -74,11 +74,74 @@ class ChaoxingCookieJarTest {
         assertTrue(dump.contains("Domain=passport2.chaoxing.com"))
         assertTrue(dump.contains("Domain=chaoxing.com"))
 
-        val restored = jar()
-        restored.merge("chaoxing.com", dump) // 模拟 loadCookieJar 的装载
-        assertEquals("route=aaa", restored.header("passport2.chaoxing.com", "/fanyalogin"))
-        assertEquals("route=bbb", restored.header("mooc1-api.chaoxing.com", "/mooc-ans/work/transfer/stu-work"))
-        assertTrue(restored.header("mooc1-api.chaoxing.com", "/mooc-ans/work/transfer/stu-work").contains("vc3=v"))
+        val restored = ChaoxingRepository.parseCookieJar(dump)
+        val loginHeader = restored.header("passport2.chaoxing.com", "/fanyalogin")
+        assertTrue(loginHeader.contains("route=aaa"))
+        assertTrue(loginHeader.contains("vc3=v"))
+        val apiHeader = restored.header("mooc1-api.chaoxing.com", "/mooc-ans/work/transfer/stu-work")
+        assertTrue(apiHeader.contains("route=bbb"))
+        assertTrue(apiHeader.contains("vc3=v"))
+        assertFalse(apiHeader.contains("route=aaa"))
+    }
+
+    @Test
+    fun `单条结构化 cookie 没有换行也能按 Domain Path 读回`() {
+        val j = jar()
+        j.merge("passport2.chaoxing.com", "vc3=only; Domain=.chaoxing.com; Path=/")
+
+        val dump = j.toCookieString()
+        assertFalse(dump.contains('\n'))
+        assertTrue(dump.contains("Domain="))
+
+        val restored = ChaoxingRepository.parseCookieJar(dump)
+        assertEquals("vc3=only", restored.header("mooc1-api.chaoxing.com", "/mooc-ans/work/transfer/stu-work"))
+        assertEquals("vc3=only", restored.header("passport2.chaoxing.com", "/fanyalogin"))
+        assertFalse(restored.names("passport2.chaoxing.com").contains("Domain"))
+        assertFalse(restored.names("passport2.chaoxing.com").contains("Path"))
+        assertTrue(restored.header("passport2.chaoxing.com", "/fanyalogin").contains("vc3=only"))
+        assertFalse(restored.header("passport2.chaoxing.com", "/fanyalogin").contains("Domain="))
+        assertFalse(restored.header("passport2.chaoxing.com", "/fanyalogin").contains("Path="))
+    }
+
+    @Test
+    fun `单条 host-only 结构化 cookie 读回后仍只发往原域`() {
+        val j = jar()
+        j.merge("passport2.chaoxing.com", "JSESSIONID=s1; Path=/")
+
+        val dump = j.toCookieString()
+        assertFalse(dump.contains('\n'))
+
+        val restored = ChaoxingRepository.parseCookieJar(dump)
+        assertEquals("JSESSIONID=s1", restored.header("passport2.chaoxing.com", "/fanyalogin"))
+        assertTrue(restored.header("mooc1-api.chaoxing.com", "/mooc-ans/work/transfer/stu-work").isBlank())
+        assertFalse(restored.names("passport2.chaoxing.com").contains("Domain"))
+        assertFalse(restored.names("passport2.chaoxing.com").contains("Path"))
+    }
+
+    @Test
+    fun `旧版扁平 cookie 串会迁移到 chaoxing 域`() {
+        val restored = ChaoxingRepository.parseCookieJar("vc3=legacy; _uid=42; fid=7")
+
+        assertTrue(restored.names("passport2.chaoxing.com").containsAll(setOf("vc3", "_uid", "fid")))
+        assertTrue(restored.header("mooc1-api.chaoxing.com", "/mooc-ans/work/transfer/stu-work").contains("vc3=legacy"))
+        assertTrue(restored.header("passport2.chaoxing.com", "/fanyalogin").contains("_uid=42"))
+        assertFalse(restored.names("passport2.chaoxing.com").contains("Domain"))
+        assertFalse(restored.names("passport2.chaoxing.com").contains("Path"))
+    }
+
+    @Test
+    fun `登录域 names 同时计入一级域与登录域 cookie`() {
+        val j = jar()
+        j.merge("passport2.chaoxing.com", "vc3=domain-wide; Domain=.chaoxing.com; Path=/")
+        j.merge("passport2.chaoxing.com", "_uid=login-host; Path=/")
+
+        val loginHostNames = j.names("passport2.chaoxing.com")
+        assertTrue(loginHostNames.containsAll(setOf("vc3", "_uid")))
+
+        // 只查 chaoxing.com 时，host-only 挂在登录域上的 _uid 不会命中
+        val apexNames = j.names("chaoxing.com")
+        assertTrue(apexNames.contains("vc3"))
+        assertFalse(apexNames.contains("_uid"))
     }
 
     @Test
